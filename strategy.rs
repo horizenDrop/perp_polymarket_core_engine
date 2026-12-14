@@ -2,6 +2,42 @@
 
 pub const SECS_PER_HOUR: i64 = 3_600;
 
+/// Smallest marketable BUY Polymarket accepts, in USDC of notional.
+pub const MIN_MARKETABLE_BUY_USD: f64 = 1.0;
+
+/// Polymarket's fee schedule for one market (V2): a taker pays
+/// `shares × rate × (p × (1 − p))^exponent` USDC.  The CLOB publishes it per market at
+/// `GET /clob-markets/{condition_id}`, field `fd` (`r` rate, `e` exponent); a market
+/// without `fd` is fee-free.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fee {
+    pub rate: f64,
+    pub exponent: f64,
+}
+
+impl Fee {
+    pub const FREE: Self = Self {
+        rate: 0.0,
+        exponent: 1.0,
+    };
+    /// The Crypto category as of December 2026.
+    pub const CRYPTO: Self = Self {
+        rate: 0.072,
+        exponent: 1.0,
+    };
+
+    /// Taker fee in USDC for `shares` filled at `price`, rounded to the 6 decimals USDC
+    /// carries (anything smaller rounds to zero).
+    pub fn taker(self, shares: f64, price: f64) -> f64 {
+        let base = (price * (1.0 - price)).max(0.0);
+        let fee = shares * self.rate * base.powf(self.exponent);
+        if !fee.is_finite() || fee <= 0.0 {
+            return 0.0;
+        }
+        (fee * 1e6).round() / 1e6
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub d_min: f64,
@@ -17,7 +53,6 @@ pub struct Config {
     pub stake_c: f64,
     pub c_min: f64,
     pub funding_rate: f64,
-    pub fee_rate: f64,
     pub max_bid_ask_spread: f64,
     pub price_impact: f64,
     pub parallel_orders_per_market: usize,
@@ -45,7 +80,6 @@ impl Default for Config {
             stake_c: 1.0,
             c_min: 1.0,
             funding_rate: 0.000_015,
-            fee_rate: 0.07,
             max_bid_ask_spread: 0.06,
             price_impact: 0.01,
             parallel_orders_per_market: 2,
@@ -65,6 +99,10 @@ pub struct Market {
     pub yes_token_id: String,
     pub strike_k: f64,
     pub expiry_ts: i64,
+    /// This market's taker fee, from `/clob-markets` (`Fee::FREE` when fees are off).
+    pub fee: Fee,
+    /// Gamma's `acceptingOrders`: false while the market is paused or close-only.
+    pub accepting_orders: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -132,6 +170,8 @@ pub struct Position {
     pub hedge_closed: bool,
     pub hedge_pnl_locked: f64,
     pub hedge_closed_ts: Option<i64>,
+    /// The market's fee, fixed at entry; it also prices the Phase-2 buy and the sale.
+    pub fee: Fee,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -163,12 +203,14 @@ pub enum Reject {
     ExpiryWindow(f64),
     BelowStrike,
     Distance(f64),
+    NotAcceptingOrders,
     NoAsk,
     NoBid,
     CrossedBook,
     AskRange(f64),
     Spread(f64),
     Liquidity(f64),
+    BelowMinOrder(f64),
     CondSlDistance(f64),
 }
 
@@ -204,23 +246,16 @@ pub struct HedgeLeg {
     pub funding_rate: f64,
 }
 
-pub fn taker_fee(shares: f64, price: f64, fee_rate: f64) -> f64 {
-    let fee = shares * fee_rate * price * (1.0 - price);
-    if !fee.is_finite() || fee <= 0.0 {
-        return 0.0;
-    }
-    (fee * 1e5).round() / 1e5
-}
-
+/// Mark-to-market PnL: the YES leg sold at `bid` as a taker, paying `exit_fee`.
 pub fn compute_pnl(
     bets: &[Bet],
     hedge: &HedgeLeg,
     btc: f64,
     bid: f64,
     stake_c: f64,
-    fee_rate: f64,
+    exit_fee: Fee,
 ) -> Pnl {
-    pnl_at(bets, hedge, btc, bid, stake_c, fee_rate)
+    pnl_at(bets, hedge, btc, bid, stake_c, exit_fee)
 }
 
 pub fn settlement_pnl(cfg: &Config, pos: &Position, btc: f64, yes_won: bool) -> Pnl {
@@ -231,7 +266,7 @@ pub fn settlement_pnl(cfg: &Config, pos: &Position, btc: f64, yes_won: bool) -> 
         funding_rate: cfg.funding_rate,
     };
     let payout = if yes_won { 1.0 } else { 0.0 };
-    let pnl = pnl_at(&pos.bets, &hedge, btc, payout, cfg.stake_c, 0.0);
+    let pnl = pnl_at(&pos.bets, &hedge, btc, payout, cfg.stake_c, Fee::FREE);
     lock_hedge(cfg, pos, pnl)
 }
 
@@ -241,7 +276,7 @@ fn pnl_at(
     btc: f64,
     price: f64,
     stake_c: f64,
-    exit_fee_rate: f64,
+    exit_fee: Fee,
 ) -> Pnl {
     let HedgeLeg {
         btc_entry,
@@ -254,7 +289,7 @@ fn pnl_at(
     }
     let shares: f64 = bets.iter().map(|b| b.n).sum();
     let entry_fees: f64 = bets.iter().map(|b| b.fee).sum();
-    let fees_usd = entry_fees + taker_fee(shares, price, exit_fee_rate);
+    let fees_usd = entry_fees + exit_fee.taker(shares, price);
     let gross_usd: f64 = bets.iter().map(|b| b.n * (price - b.entry_ask)).sum();
     let market_usd = gross_usd - fees_usd;
     let funding_usd = q * funding_hours as f64 * funding_rate * btc;
@@ -283,7 +318,7 @@ pub fn position_pnl(cfg: &Config, pos: &Position, btc: f64, bid: f64) -> Pnl {
         funding_hours: pos.funding_hours,
         funding_rate: cfg.funding_rate,
     };
-    let pnl = compute_pnl(&pos.bets, &hedge, btc, bid, cfg.stake_c, cfg.fee_rate);
+    let pnl = compute_pnl(&pos.bets, &hedge, btc, bid, cfg.stake_c, pos.fee);
     lock_hedge(cfg, pos, pnl)
 }
 
@@ -339,6 +374,9 @@ pub fn evaluate_entry(
     if d < cfg.d_min {
         return Err(Reject::Distance(d));
     }
+    if !market.accepting_orders {
+        return Err(Reject::NotAcceptingOrders);
+    }
 
     let best_ask = book.best_ask().ok_or(Reject::NoAsk)?;
     let best_bid = book.best_bid().ok_or(Reject::NoBid)?;
@@ -357,9 +395,12 @@ pub fn evaluate_entry(
     if depth < cfg.c_min {
         return Err(Reject::Liquidity(depth));
     }
+    if cfg.stake_c < MIN_MARKETABLE_BUY_USD {
+        return Err(Reject::BelowMinOrder(cfg.stake_c));
+    }
 
     let n = cfg.stake_c / best_ask;
-    let fee = taker_fee(n, best_ask, cfg.fee_rate);
+    let fee = market.fee.taker(n, best_ask);
     let pi = n - cfg.stake_c - fee;
     let q = cfg.stake_c / d;
     let dist_cond_sl = pi / q;
@@ -389,6 +430,7 @@ pub fn evaluate_entry(
         hedge_closed: false,
         hedge_pnl_locked: 0.0,
         hedge_closed_ts: None,
+        fee: market.fee,
     })
 }
 
@@ -471,7 +513,7 @@ pub fn evaluate_position(
     };
 
     let n_new = cfg.stake_c / ask;
-    let fee_new = taker_fee(n_new, ask, cfg.fee_rate);
+    let fee_new = pos.fee.taker(n_new, ask);
     let n_total: f64 = pos.bets.iter().map(|b| b.n).sum::<f64>() + n_new;
     let fees_total: f64 = pos.bets.iter().map(|b| b.fee).sum::<f64>() + fee_new;
     let c_total = (pos.bets.len() + 1) as f64 * cfg.stake_c;
@@ -566,34 +608,64 @@ mod tests {
             yes_token_id: "t".to_string(),
             strike_k: k,
             expiry_ts,
+            fee: Fee::CRYPTO,
+            accepting_orders: true,
         }
     }
 
-    fn fee_free() -> Config {
-        Config {
-            fee_rate: 0.0,
-            ..Config::default()
+    fn free_market(k: f64, expiry_ts: i64) -> Market {
+        Market {
+            fee: Fee::FREE,
+            ..market(k, expiry_ts)
         }
     }
 
     #[test]
     fn taker_fee_follows_the_published_curve() {
-        assert!((taker_fee(100.0, 0.50, 0.07) - 1.75).abs() < 1e-9);
-        assert!((taker_fee(100.0, 0.30, 0.07) - taker_fee(100.0, 0.70, 0.07)).abs() < 1e-9);
-        assert!((taker_fee(1.0, 0.999, 0.07) - 0.00007).abs() < 1e-12);
-        assert_eq!(taker_fee(0.01, 0.999, 0.07), 0.0);
-        assert_eq!(taker_fee(100.0, 0.50, 0.0), 0.0);
+        let crypto = Fee::CRYPTO;
+        assert!((crypto.taker(100.0, 0.50) - 1.80).abs() < 1e-9);
+        assert!((crypto.taker(100.0, 0.30) - crypto.taker(100.0, 0.70)).abs() < 1e-9);
+        assert!((crypto.taker(1.0, 0.999) - 0.000072).abs() < 1e-12);
+        assert_eq!(crypto.taker(0.001, 0.999), 0.0);
+        assert_eq!(Fee::FREE.taker(100.0, 0.50), 0.0);
+        let squared = Fee {
+            rate: 0.25,
+            exponent: 2.0,
+        };
+        assert!((squared.taker(100.0, 0.50) - 1.5625).abs() < 1e-9);
     }
 
     #[test]
     fn entry_fee_shrinks_the_conditional_sl_distance() {
-        let m = market(79_000.0, 24 * SECS_PER_HOUR);
+        let cfg = Config::default();
         let b = book(0.59, 0.60, 500.0);
-        let free = evaluate_entry(&fee_free(), &m, 80_000.0, &b, 0, 0, &[]).unwrap();
-        let paid = evaluate_entry(&Config::default(), &m, 80_000.0, &b, 0, 0, &[]).unwrap();
-        assert!((paid.bets[0].fee - 0.028).abs() < 1e-9);
+        let free_m = free_market(79_000.0, 24 * SECS_PER_HOUR);
+        let free = evaluate_entry(&cfg, &free_m, 80_000.0, &b, 0, 0, &[]).unwrap();
+        let m = market(79_000.0, 24 * SECS_PER_HOUR);
+        let paid = evaluate_entry(&cfg, &m, 80_000.0, &b, 0, 0, &[]).unwrap();
+        assert!((paid.bets[0].fee - 0.0288).abs() < 1e-9);
+        assert_eq!(paid.fee, Fee::CRYPTO);
         let expected = free.conditional_sl - paid.bets[0].fee / paid.q;
         assert!((paid.conditional_sl - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn entry_rejects_closed_markets_and_stakes_below_the_minimum() {
+        let b = book(0.59, 0.60, 500.0);
+        let paused = Market {
+            accepting_orders: false,
+            ..market(79_000.0, 24 * SECS_PER_HOUR)
+        };
+        let err = evaluate_entry(&Config::default(), &paused, 80_000.0, &b, 0, 0, &[]);
+        assert_eq!(err.unwrap_err(), Reject::NotAcceptingOrders);
+        let small = Config {
+            stake_c: 0.5,
+            c_min: 0.5,
+            ..Config::default()
+        };
+        let m = market(79_000.0, 24 * SECS_PER_HOUR);
+        let err = evaluate_entry(&small, &m, 80_000.0, &b, 0, 0, &[]);
+        assert_eq!(err.unwrap_err(), Reject::BelowMinOrder(0.5));
     }
 
     #[test]
@@ -602,7 +674,7 @@ mod tests {
         let m = market(79_000.0, 24 * SECS_PER_HOUR);
         let pos = evaluate_entry(&cfg, &m, 80_000.0, &book(0.59, 0.60, 500.0), 0, 0, &[]).unwrap();
         let pnl = position_pnl(&cfg, &pos, 80_000.0, 0.60);
-        let exit_fee = taker_fee(pos.bets[0].n, 0.60, cfg.fee_rate);
+        let exit_fee = pos.fee.taker(pos.bets[0].n, 0.60);
         assert!((pnl.fees_usd - (pos.bets[0].fee + exit_fee)).abs() < 1e-9);
         assert!((pnl.total_usd + pnl.fees_usd).abs() < 1e-9);
     }
@@ -621,9 +693,9 @@ mod tests {
 
     #[test]
     fn entry_sets_conditional_sl_from_distance_and_ask() {
-        let cfg = fee_free();
+        let cfg = Config::default();
         let now = 0;
-        let m = market(79_000.0, 24 * SECS_PER_HOUR);
+        let m = free_market(79_000.0, 24 * SECS_PER_HOUR);
         let pos =
             evaluate_entry(&cfg, &m, 80_000.0, &book(0.59, 0.60, 500.0), now, 0, &[]).unwrap();
         assert!((pos.q - 1.0 / 1000.0).abs() < 1e-12);
@@ -695,7 +767,7 @@ mod tests {
             80_000.0,
             0.6,
             1.0,
-            0.07,
+            Fee::CRYPTO,
         );
         assert_eq!(p, Pnl::default());
     }

@@ -36,25 +36,27 @@ The intended source of return is Polymarket repricing the YES token toward $1.00
 | 5 | Time to expiry | `1 … 36 h` | `ExpiryWindow` |
 | 6 | BTC strictly above strike | `BTC > K` | `BelowStrike` |
 | 7 | Distance to strike | `D >= $700` | `Distance` |
-| 8 | Ask side has a price | present | `NoAsk` |
-| 9 | Bid side has a price | present | `NoBid` |
-| 10 | YES best ask | `>= 1e-6`, within `0.00 … 0.80` | `AskRange` |
-| 11 | Book not crossed | `bid < ask` | `CrossedBook` |
-| 12 | Bid-ask spread | `<= 0.06` | `Spread` |
-| 13 | Depth within `best_ask + 0.01` | `>= $1` | `Liquidity` |
-| 14 | Conditional-SL distance | `>= $400` | `CondSlDistance` |
+| 8 | Market takes orders (Gamma `acceptingOrders`) | `true` | `NotAcceptingOrders` |
+| 9 | Ask side has a price | present | `NoAsk` |
+| 10 | Bid side has a price | present | `NoBid` |
+| 11 | YES best ask | `>= 1e-6`, within `0.00 … 0.80` | `AskRange` |
+| 12 | Book not crossed | `bid < ask` | `CrossedBook` |
+| 13 | Bid-ask spread | `<= 0.06` | `Spread` |
+| 14 | Depth within `best_ask + 0.01` | `>= $1` | `Liquidity` |
+| 15 | Stake at least the marketable-buy minimum | `stake_c >= $1` | `BelowMinOrder` |
+| 16 | Conditional-SL distance | `>= $400` | `CondSlDistance` |
 
 Checks 1 to 3 read counts and timestamps that the **caller** supplies, so what counts as an open position is the caller's policy. In the bot this module came from, Phase-2 bets were not counted toward either limit.
 
 ## Formulas
 
 ```text
-fee(n, p) = round5(n · fee_rate · p · (1 − p))   Polymarket taker fee, USDC
+fee(n, p) = round6(n · rate · (p · (1 − p))^exp)  Polymarket taker fee, USDC (Market::fee)
 
 n        = C / ask                        YES tokens bought
 pi       = n − C − fee(n, ask)            maximum profit on the YES leg, net of the entry fee
 Q        = C / D                          hedge size in BTC
-dist_csl = pi / Q = D · (1 − ask) · (1/ask − fee_rate)   distance to the Phase-2 trigger
+dist_csl = pi / Q = D · (1 − ask) · (1/ask − rate)   distance to the Phase-2 trigger (exp = 1)
 
 conditional_sl = BTC_entry + dist_csl
 stop_loss      = BTC_entry + (n_total − c_total − fees_total) / Q
@@ -69,9 +71,9 @@ total_pct  = total_pnl / c_total · 100
 
 ## Fees
 
-Since 2026 Polymarket charges takers `shares · fee_rate · p · (1 − p)` USDC on every fill in fee-enabled categories, rounded to 5 decimals. The rate for Crypto markets is `0.07`, which peaks at $1.75 per 100 shares at `p = 0.50`. Makers pay nothing and receive 20% of the taker fees collected in their market as a daily rebate. Redeeming a resolved market is not a trade and carries no fee.
+Polymarket charges takers `shares · rate · (p · (1 − p))^exp` USDC per fill (its V2 fee schedule), rounded to the 6 decimals USDC carries. Rate and exponent are set per market: the CLOB publishes them at `GET /clob-markets/{condition_id}`, field `fd` (`r` rate, `e` exponent, `to` taker-only), and a market without `fd` is fee-free. Crypto markets currently use `Fee::CRYPTO`, rate `0.072` and exponent `1`, which peaks at $1.80 per 100 shares at `p = 0.50`. Makers pay nothing on taker-only markets; since 20 November 2026 their rebates are tiered by 30-day maker volume. Redeeming a resolved market is not a trade and carries no fee.
 
-Every leg of this strategy is a taker order, so the module charges the fee on each buy and, in mark-to-market PnL, on selling the whole YES leg at the bid. `position_pnl` is therefore a liquidation value, and the take-profit and break-even exits fire on net numbers. At expiry use `settlement_pnl`, which pays out $1 or $0 per token with no exit fee. Set `fee_rate` to `0.0` for a fee-free market or to reproduce the pre-fee model.
+The caller puts each market's fee on `Market::fee` (`Fee::FREE` when Gamma reports `feesEnabled = false`). `evaluate_entry` copies it onto the `Position`, so the Phase-2 buy and the exit are priced with the fee the position was opened under. Every leg of this strategy is a taker order, so the module charges the fee on each buy and, in mark-to-market PnL, on selling the whole YES leg at the bid. `position_pnl` is therefore a liquidation value, and the take-profit and break-even exits fire on net numbers. At expiry use `settlement_pnl`, which pays out $1 or $0 per token with no exit fee. `Fee::FREE` everywhere reproduces the pre-fee model.
 
 ## Position lifecycle
 
@@ -129,7 +131,6 @@ Rows 15 and 16 are the single-tick case: BTC clears `conditional_sl` and the fre
 | `stake_c` | `1.0` | Stake per bet, USD |
 | `c_min` | `1.0` | Minimum fill inside the price-impact window |
 | `funding_rate` | `0.000015` | Perp funding per hour, as a fraction |
-| `fee_rate` | `0.07` | Polymarket taker fee rate (Crypto category); `0.0` disables fees |
 | `max_bid_ask_spread` | `0.06` | Maximum YES spread |
 | `price_impact` | `0.01` | Asks counted only up to `best_ask + this` |
 | `parallel_orders_per_market` | `2` | Open positions per market |
@@ -138,6 +139,8 @@ Rows 15 and 16 are the single-tick case: BTC clears `conditional_sl` and the fre
 | `tracking_timeout_hours` | `25` | Forced exit from tracking mode |
 | `max_bank_loss_pct` | `20.0` | Halt threshold on deposit drawdown |
 | `deposit_market` / `deposit_perp` | `500.0` / `500.0` | Balances behind `deposit_pnl_pct` |
+
+The fee is not a `Config` key: it belongs to the market (`Market::fee`, see [Fees](#fees)).
 
 ## Using it
 
@@ -159,7 +162,9 @@ loop {
     if let Action::Close(reason) = action {
         let pnl = match reason {
             CloseReason::MarketExpiry if now_ts >= position.expiry_ts => {
-                settlement_pnl(&cfg, &position, btc, btc > position.strike_k)
+                // YES wins if the Binance BTC/USDT 1-minute candle at 12:00 ET closes
+                // above K: check each market's rules on Polymarket.
+                settlement_pnl(&cfg, &position, btc, binance_noon_close > position.strike_k)
             }
             _ => position_pnl(&cfg, &position, btc, bid),
         };
@@ -179,7 +184,7 @@ PnL can also be computed without a `Position`, by describing the hedge directly:
 
 ```rust
 let hedge = HedgeLeg { btc_entry, q, funding_hours, funding_rate };
-let pnl = compute_pnl(&bets, &hedge, btc, bid, stake_c, fee_rate);
+let pnl = compute_pnl(&bets, &hedge, btc, bid, stake_c, market.fee);
 ```
 
 There is no `Cargo.toml` on purpose. Drop the file into an existing crate as a module, or build it standalone:
@@ -189,7 +194,7 @@ rustc --edition 2021 --crate-type lib strategy.rs
 rustc --edition 2021 --test strategy.rs -o strategy_tests && ./strategy_tests
 ```
 
-Verified on rustc 1.100.0: builds with no warnings, `clippy::all` clean, `rustfmt --check` clean, 11 unit tests covering entry sizing, the rejection ladder, the Phase-2 transition, the hedge-only stop, tracking exits, the fee curve, the fee-adjusted trigger, net mark-to-market and settlement.
+Verified on rustc 1.100.0: builds with no warnings, `clippy::all` clean, `rustfmt --check` clean, 12 unit tests covering entry sizing, the rejection ladder (including closed markets and the $1 minimum), the Phase-2 transition, the hedge-only stop, tracking exits, the fee curve and its exponent, the fee-adjusted trigger, net mark-to-market and settlement.
 
 ## Results
 
@@ -209,7 +214,7 @@ Unless stated otherwise, simulations model BTC as a driftless geometric Brownian
 
 **The position is short volatility, and on the wrong side of it.** Buying an in-the-money binary and hedging it is a short-vol trade: negative gamma, negative vega, high win rate, fat left tail. Measured on 2026-09-20 with BTC at $80,857, the only Polymarket expiry inside the 1 to 36 hour window priced at 19.2% implied volatility, and the next one out, at 37.3 hours, at 27.3%. BTC realized 20.7% over the preceding 24 hours and between 34.6% and 38.6% on every lookback from 7 to 90 days. Each expiry also showed a smile, 26% to 31% near the money against 32% to 39% in the wings, and the `ask <= 0.80` filter lands near its bottom. That is a single snapshot taken on an unusually calm day and is not a statistical result on its own, but the sign of the gap is not marginal.
 
-**Taker fees roughly double the loss.** The numbers above predate Polymarket's taker fee. A re-run with the fee modelled (20,000 driftless paths, 50% volatility, fair-value quotes with a 2-cent spread, 2-minute steps) moved mean PnL per trade from `−$0.054` to `−$0.114` with BTC at $100,000 on a 24-hour expiry, and from `−$0.058` to `−$0.110` at $69,000 on 36 hours. Fees average `$0.055` per trade, because a position that reaches Phase 2 pays the fee on two buys and on the sale. The entry mispricing needed to break even rises from about 4 cents to about 8 cents per share. Without Phase 2 the loss is `−$0.037` before fees and `−$0.075` after.
+**Taker fees roughly double the loss.** The numbers above predate Polymarket's taker fee. A re-run with the fee modelled (20,000 driftless paths, 50% volatility, fair-value quotes with a 2-cent spread, 2-minute steps) moved mean PnL per trade from `−$0.054` to `−$0.114` with BTC at $100,000 on a 24-hour expiry, and from `−$0.058` to `−$0.110` at $69,000 on 36 hours. Fees average `$0.055` per trade, because a position that reaches Phase 2 pays the fee on two buys and on the sale. The entry mispricing needed to break even rises from about 4 cents to about 8 cents per share. Without Phase 2 the loss is `−$0.037` before fees and `−$0.075` after. These runs used the earlier `0.07` rate; the current `0.072` raises the fee part by about 3%.
 
 **The dollar thresholds no longer fit the price.** `dist_csl` cannot exceed roughly `0.22` standard deviations of the horizon. With BTC at $69,000, 50% volatility and a 24-hour expiry that ceiling is about $395 at the ask and $375 once the entry fee is netted out, below `dist_cond_sl_min = 400`, so no market can pass the entry filter at all. It reopens only with more volatility or a longer horizon: $461 at 36 hours.
 
@@ -221,4 +226,4 @@ MIT. See [LICENSE](LICENSE).
 
 ## Status
 
-Extracted and published as-is, not maintained. The project it came from is [polymarket-live-tests](https://github.com/horizenDrop/polymarket-live-tests).
+Extracted from [polymarket-live-tests](https://github.com/horizenDrop/polymarket-live-tests) and kept in step with its venue rules. Last updated December 2026 for Polymarket's per-market V2 fee schedule, the `acceptingOrders` flag and the $1 marketable-buy minimum. Polymarket's Nex matching engine (14 December 2026) and the taker delay on crypto markets (150 ms, announced to drop to 100 ms on 18 December) change execution, not the formulas here: this module makes no timing assumptions.
