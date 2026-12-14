@@ -27,15 +27,15 @@ impl Fee {
         exponent: 1.0,
     };
 
-    /// Taker fee in USDC for `shares` filled at `price`, rounded to the 6 decimals USDC
-    /// carries (anything smaller rounds to zero).
+    /// Taker fee in USDC for `shares` filled at `price`, rounded to 5 decimals as Polymarket
+    /// charges it: the smallest fee is 0.00001 and anything below half of that is free.
     pub fn taker(self, shares: f64, price: f64) -> f64 {
         let base = (price * (1.0 - price)).max(0.0);
         let fee = shares * self.rate * base.powf(self.exponent);
         if !fee.is_finite() || fee <= 0.0 {
             return 0.0;
         }
-        (fee * 1e6).round() / 1e6
+        (fee * 1e5).round() / 1e5
     }
 }
 
@@ -628,6 +628,8 @@ mod tests {
         assert!((crypto.taker(100.0, 0.30) - crypto.taker(100.0, 0.70)).abs() < 1e-9);
         assert!((crypto.taker(1.0, 0.999) - 0.00001).abs() < 1e-12);
         assert_eq!(crypto.taker(0.001, 0.999), 0.0);
+        // Rounded to 5 decimals: 0.00755097 is charged as 0.00755, not 0.007551.
+        assert!((crypto.taker(7.0, 0.123) - 0.00755).abs() < 1e-12);
         assert_eq!(Fee::FREE.taker(100.0, 0.50), 0.0);
         let squared = Fee {
             rate: 0.25,

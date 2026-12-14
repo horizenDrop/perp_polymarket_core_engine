@@ -51,7 +51,7 @@ Checks 1 to 3 read counts and timestamps that the **caller** supplies, so what c
 ## Formulas
 
 ```text
-fee(n, p) = round6(n · rate · (p · (1 − p))^exp)  Polymarket taker fee, USDC (Market::fee)
+fee(n, p) = round5(n · rate · (p · (1 − p))^exp)  Polymarket taker fee, USDC (Market::fee)
 
 n        = C / ask                        YES tokens bought
 pi       = n − C − fee(n, ask)            maximum profit on the YES leg, net of the entry fee
@@ -71,7 +71,7 @@ total_pct  = total_pnl / c_total · 100
 
 ## Fees
 
-Polymarket charges takers `shares · rate · (p · (1 − p))^exp` USDC per fill (its V2 fee schedule), rounded to the 6 decimals USDC carries. Rate and exponent are set per market: the CLOB publishes them at `GET /clob-markets/{condition_id}`, field `fd` (`r` rate, `e` exponent, `to` taker-only), and a market without `fd` is fee-free. `Fee::CRYPTO` is the December 2026 Crypto rate, which covers the daily "Bitcoin above" markets this strategy trades: rate `0.01`, exponent `1`, at most $0.25 per 100 shares (at `p = 0.50`). The BTC 5- and 15-minute up/down markets are the exception at `0.05`. Makers pay nothing on taker-only markets; since 20 November 2026 their rebates are tiered by 30-day maker volume. Redeeming a resolved market is not a trade and carries no fee.
+Polymarket charges takers `shares · rate · (p · (1 − p))^exp` USDC per fill (its V2 fee schedule), rounded to 5 decimals (the smallest fee is 0.00001). Rate and exponent are set per market: the CLOB publishes them at `GET /clob-markets/{condition_id}`, field `fd` (`r` rate, `e` exponent, `to` taker-only), and a market without `fd` is fee-free. `Fee::CRYPTO` is the December 2026 Crypto rate, which covers the daily "Bitcoin above" markets this strategy trades: rate `0.01`, exponent `1`, at most $0.25 per 100 shares (at `p = 0.50`). The BTC 5- and 15-minute up/down markets are the exception at `0.05`. Makers pay nothing on taker-only markets; since 20 November 2026 their rebates are tiered by 30-day maker volume. Redeeming a resolved market is not a trade and carries no fee.
 
 The caller puts each market's fee on `Market::fee` (`Fee::FREE` when Gamma reports `feesEnabled = false`). `evaluate_entry` copies it onto the `Position`, so the Phase-2 buy and the exit are priced with the fee the position was opened under. Every leg of this strategy is a taker order, so the module charges the fee on each buy and, in mark-to-market PnL, on selling the whole YES leg at the bid. `position_pnl` is therefore a liquidation value, and the take-profit and break-even exits fire on net numbers. At expiry use `settlement_pnl`, which pays out $1 or $0 per token with no exit fee. `Fee::FREE` everywhere reproduces the pre-fee model.
 
