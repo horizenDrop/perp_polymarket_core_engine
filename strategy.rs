@@ -20,9 +20,10 @@ impl Fee {
         rate: 0.0,
         exponent: 1.0,
     };
-    /// The Crypto category as of December 2026.
+    /// Crypto markets as of December 2026, the daily "Bitcoin above" ones included. BTC 5- and
+    /// 15-minute up/down markets are the exception at 0.05.
     pub const CRYPTO: Self = Self {
-        rate: 0.072,
+        rate: 0.01,
         exponent: 1.0,
     };
 
@@ -623,9 +624,9 @@ mod tests {
     #[test]
     fn taker_fee_follows_the_published_curve() {
         let crypto = Fee::CRYPTO;
-        assert!((crypto.taker(100.0, 0.50) - 1.80).abs() < 1e-9);
+        assert!((crypto.taker(100.0, 0.50) - 0.25).abs() < 1e-9);
         assert!((crypto.taker(100.0, 0.30) - crypto.taker(100.0, 0.70)).abs() < 1e-9);
-        assert!((crypto.taker(1.0, 0.999) - 0.000072).abs() < 1e-12);
+        assert!((crypto.taker(1.0, 0.999) - 0.00001).abs() < 1e-12);
         assert_eq!(crypto.taker(0.001, 0.999), 0.0);
         assert_eq!(Fee::FREE.taker(100.0, 0.50), 0.0);
         let squared = Fee {
@@ -643,7 +644,7 @@ mod tests {
         let free = evaluate_entry(&cfg, &free_m, 80_000.0, &b, 0, 0, &[]).unwrap();
         let m = market(79_000.0, 24 * SECS_PER_HOUR);
         let paid = evaluate_entry(&cfg, &m, 80_000.0, &b, 0, 0, &[]).unwrap();
-        assert!((paid.bets[0].fee - 0.0288).abs() < 1e-9);
+        assert!((paid.bets[0].fee - 0.004).abs() < 1e-9);
         assert_eq!(paid.fee, Fee::CRYPTO);
         let expected = free.conditional_sl - paid.bets[0].fee / paid.q;
         assert!((paid.conditional_sl - expected).abs() < 1e-6);
